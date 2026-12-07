@@ -1,21 +1,66 @@
-IMAGE_RAW = 'image-raw'
-IMAGE_SEGMENT = 'image-segment'
-IMAGE_COLORBAR = 'image-colorbar'
-IMAGE_ANALYSIS = 'image-analysis'
+# Graphs
+IMAGE_RAW = "image-raw"
+IMAGE_SEGMENT = "image-segment"
+IMAGE_ANALYSIS = "image-analysis"
+ANALYSIS_HISTOGRAM = "analysis-histogram"
 
-UPLOAD_RAW = 'upload-raw'
-UPLOAD_SEGMENT = 'upload-segment'
-BACKUP_SEGMENT = 'backup-segment'
+# Client stores
+STORE_RAW = "store-raw"
+BACKUP_SEGMENT = "backup-segment"
+STORE_UNDO = "store-undo"
+STORE_SELECTION = "store-selection"
 
-LOADING_SEGMENT = 'loading-segment'
-BUTTON_SEGMENT = 'button-segment'
+# Header & status
+DROPDOWN_SAMPLE = "dropdown-sample"
+STATUS_BADGE = "status-badge"
+STORE_DATA_DIR = "store-data-dir"
+STORE_BROWSE_DIR = "store-browse-dir"
+BUTTON_BROWSE_FOLDER = "button-browse-folder"
+MODAL_FOLDER_BROWSER = "modal-folder-browser"
+INPUT_FOLDER_PATH = "input-folder-path"
+BUTTON_FOLDER_GO = "button-folder-go"
+BUTTON_FOLDER_UP = "button-folder-up"
+FOLDER_BROWSER_STATUS = "folder-browser-status"
+FOLDER_BROWSER_LIST = "folder-browser-list"
+FOLDER_IMAGE_PREVIEW = "folder-image-preview"
+BUTTON_FOLDER_CANCEL = "button-folder-cancel"
+BUTTON_FOLDER_SELECT = "button-folder-select"
 
-CHECKLIST_OVERLAP = 'overlap-checklist'
-DOWNLOAD = 'download'
-LOADING_DOWNLOAD = 'loading-download'
-BUTTON_DOWNLOAD = 'button-download'
+# Raw image & segmentation controls
+UPLOAD_RAW = "upload-raw"
+UPLOAD_RAW_DROP = "upload-raw-drop"
+UPLOAD_RAW_OVERLAY = "upload-raw-overlay"
+EMPTY_OVERLAY_RAW = "empty-overlay-raw"
+DROPDOWN_CHANNEL = "dropdown-channel"
+INPUT_CHANNEL_COLOR = "input-channel-color"
+INPUT_DIAMETER = "input-diameter"
+LOADING_SEGMENT = "loading-segment"
+BUTTON_SEGMENT = "button-segment"
 
-INPUT_PIXEL = 'input-pixel'
+# Segmentation editing & export controls
+UPLOAD_SEGMENT = "upload-segment"
+UPLOAD_SEGMENT_DROP = "upload-segment-drop"
+UPLOAD_SEGMENT_OVERLAY = "upload-segment-overlay"
+EMPTY_OVERLAY_SEGMENT = "empty-overlay-segment"
+BUTTON_SEGMENT_INFO = "button-segment-info"
+POPOVER_SEGMENT_INFO = "popover-segment-info"
+CHECKLIST_OVERLAP = "overlap-checklist"
+BUTTON_APPLY_SHAPES = "button-apply-shapes"
+BUTTON_UNDO = "button-undo"
+DOWNLOAD = "download"
+LOADING_DOWNLOAD = "loading-download"
+BUTTON_DOWNLOAD = "button-download"
 
-DROPDOWN_ANALYSIS = 'dropdown-analysis'
-BUTTON_DOWNLOADCSV = 'button-downloadcsv'
+# Analysis controls & summary
+INPUT_PIXEL = "input-pixel"
+DROPDOWN_ANALYSIS = "dropdown-analysis"
+DROPDOWN_COLORSCALE = "dropdown-colorscale"
+BUTTON_STATS = "button-stats"
+POPOVER_STATS = "popover-stats"
+BUTTON_CLEAR_FILTER = "button-clear-filter"
+BUTTON_ANALYSIS_INFO = "button-analysis-info"
+POPOVER_ANALYSIS_INFO = "popover-analysis-info"
+ANALYSIS_HOVER_INFO = "analysis-hover-info"
+BUTTON_DOWNLOADCSV = "button-downloadcsv"
+ANALYSIS_STATS = "analysis-stats"
+LOADING_ANALYSIS = "loading-analysis"

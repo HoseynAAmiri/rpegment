@@ -1,14 +1,13 @@
-import numpy as np
-
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+import math
 
 
 @dataclass
 class Cell:
     # Input parameters
     Label: int = 0
-    X: int = 0
-    Y: int = 0
+    X: float = 0.0
+    Y: float = 0.0
     Area: float = 0.0
     Peri: float = 0.0
     Feret: float = 0.0
@@ -20,33 +19,33 @@ class Cell:
     Neighbors: int = 0
 
     # Output parameters
-    AoP: float = np.nan
-    FeretAR: float = np.nan
-    Compactness: float = np.nan
-    Extent: float = np.nan
-    A_hull: float = np.nan
-    P_hull: float = np.nan
-    PoN: float = np.nan
-    Poly_SR: float = np.nan
-    Poly_AR: float = np.nan
-    Poly_Ave: float = np.nan
-    Hex_SR: float = np.nan
-    Hex_AR: float = np.nan
-    Hex_Ave: float = np.nan
+    AoP: float = float("nan")
+    FeretAR: float = float("nan")
+    Compactness: float = float("nan")
+    Extent: float = float("nan")
+    A_hull: float = float("nan")
+    P_hull: float = float("nan")
+    PoN: float = float("nan")
+    Poly_SR: float = float("nan")
+    Poly_AR: float = float("nan")
+    Poly_Ave: float = float("nan")
+    Hex_SR: float = float("nan")
+    Hex_AR: float = float("nan")
+    Hex_Ave: float = float("nan")
 
     def get_output(self) -> None:
-        def safe_divide(a, b):
-            return a / b if b != 0 else float('nan')
+        def safe_divide(a: float, b: float) -> float:
+            return a / b if b != 0 else float("nan")
 
         # Basic shape descriptors
         self.AoP = safe_divide(self.Area, self.Peri)
         self.FeretAR = safe_divide(self.Feret, self.MinFeret)
         self.Compactness = safe_divide(
-            np.sqrt((4.0 / np.pi) * self.Area), self.EllipMaj)
+            math.sqrt((4.0 / math.pi) * self.Area), self.EllipMaj
+        )
         self.Extent = safe_divide(self.Area, (self.Width * self.Height))
         self.A_hull = safe_divide(self.Area, self.Solidity)
-        self.P_hull = 6.0 * \
-            np.sqrt(safe_divide(self.A_hull, (1.5 * np.sqrt(3.0))))
+        self.P_hull = 6.0 * math.sqrt(safe_divide(self.A_hull, (1.5 * math.sqrt(3.0))))
 
         if self.Neighbors > 0:
             self.PoN = safe_divide(self.Peri, self.Neighbors)
@@ -57,21 +56,21 @@ class Cell:
 
         # Polygonality metrics based on the number of sides (neighbors)
         n = self.Neighbors
-        tan_pi_n = np.tan(np.pi / n)
-        denom_poly = np.sqrt((4.0 * self.Area) / (n * (1.0 / tan_pi_n)))
+        tan_pi_n = math.tan(math.pi / n)
+        denom_poly = math.sqrt((4.0 * self.Area) / (n * (1.0 / tan_pi_n)))
 
         term_poly_sr = safe_divide(self.PoN, denom_poly)
-        self.Poly_SR = 1.0 - np.sqrt((1.0 - term_poly_sr) ** 2)
+        self.Poly_SR = 1.0 - abs(1.0 - term_poly_sr)
 
-        denom_poly_ar = 0.25 * n * self.PoN ** 2 * (1.0 / tan_pi_n)
+        denom_poly_ar = 0.25 * n * self.PoN**2 * (1.0 / tan_pi_n)
         term_poly_ar = safe_divide(self.Area, denom_poly_ar)
-        self.Poly_AR = 1.0 - np.sqrt((1.0 - term_poly_ar) ** 2)
+        self.Poly_AR = 1.0 - abs(1.0 - term_poly_ar)
 
         self.Poly_Ave = 10.0 * (self.Poly_SR + self.Poly_AR) / 2.0
 
         # Hexagonality metrics based on a convex regular hexagon
         # Calculating apothems and sides
-        sqrt3 = np.sqrt(3.0)
+        sqrt3 = math.sqrt(3.0)
         apoth1 = (sqrt3 * self.Peri) / 12.0
         apoth2 = (sqrt3 * self.Feret) / 4.0
         apoth3 = self.MinFeret / 2.0
@@ -81,10 +80,10 @@ class Cell:
         side4 = self.P_hull / 6.0
 
         # Unique area calculations
-        Area_uniq = [
-            0.5 * (3.0 * sqrt3) * side1 ** 2,
-            0.5 * (3.0 * sqrt3) * side2 ** 2,
-            0.5 * (3.0 * sqrt3) * side3 ** 2,
+        area_uniq = [
+            0.5 * (3.0 * sqrt3) * side1**2,
+            0.5 * (3.0 * sqrt3) * side2**2,
+            0.5 * (3.0 * sqrt3) * side3**2,
             3.0 * side1 * apoth2,
             3.0 * side1 * apoth3,
             3.0 * side2 * apoth3,
@@ -92,27 +91,29 @@ class Cell:
             3.0 * side4 * apoth2,
             3.0 * side4 * apoth3,
             self.A_hull,
-            self.Area
+            self.Area,
         ]
 
         # Calculate area ratios
-        Area_ratio = 0.0
+        area_ratio = 0.0
         jv = 0
-        for ib in range(len(Area_uniq)):
-            for ic in range(ib + 1, len(Area_uniq)):
-                term = safe_divide(Area_uniq[ib], Area_uniq[ic])
-                Area_ratio += 1.0 - np.sqrt((1.0 - term) ** 2)
+        n_area = len(area_uniq)
+        for ib in range(n_area):
+            a_ib = area_uniq[ib]
+            for ic in range(ib + 1, n_area):
+                term = safe_divide(a_ib, area_uniq[ic])
+                area_ratio += 1.0 - abs(1.0 - term)
                 jv += 1
-        self.Hex_AR = safe_divide(Area_ratio, jv)
+        self.Hex_AR = safe_divide(area_ratio, jv)
 
         # Additional apothems for perimeter calculations
         apoth4 = (sqrt3 * self.P_hull) / 12.0
-        apoth5 = np.sqrt((4.0 * self.A_hull) / (4.5 * sqrt3))
+        apoth5 = math.sqrt((4.0 * self.A_hull) / (4.5 * sqrt3))
 
         # Unique perimeter calculations
-        Perim_uniq = [
-            np.sqrt((24.0 * self.Area) / sqrt3),
-            np.sqrt((24.0 * self.A_hull) / sqrt3),
+        perim_uniq = [
+            math.sqrt((24.0 * self.Area) / sqrt3),
+            math.sqrt((24.0 * self.A_hull) / sqrt3),
             self.Peri,
             self.P_hull,
             3.0 * self.Feret,
@@ -124,18 +125,20 @@ class Cell:
             safe_divide(2.0 * self.Area, apoth5),
             safe_divide(2.0 * self.A_hull, apoth1),
             safe_divide(2.0 * self.A_hull, apoth2),
-            safe_divide(2.0 * self.A_hull, apoth3)
+            safe_divide(2.0 * self.A_hull, apoth3),
         ]
 
         # Calculate perimeter ratios
-        Perim_ratio = 0.0
+        perim_ratio = 0.0
         jv = 0
-        for ib in range(len(Perim_uniq)):
-            for ic in range(ib + 1, len(Perim_uniq)):
-                term = safe_divide(Perim_uniq[ib], Perim_uniq[ic])
-                Perim_ratio += 1.0 - np.sqrt((1.0 - term) ** 2)
+        n_perim = len(perim_uniq)
+        for ib in range(n_perim):
+            p_ib = perim_uniq[ib]
+            for ic in range(ib + 1, n_perim):
+                term = safe_divide(p_ib, perim_uniq[ic])
+                perim_ratio += 1.0 - abs(1.0 - term)
                 jv += 1
-        self.Hex_SR = safe_divide(Perim_ratio, jv)
+        self.Hex_SR = safe_divide(perim_ratio, jv)
 
         # Average hexagonality measure
         self.Hex_Ave = 10.0 * (self.Hex_AR + self.Hex_SR) / 2.0
