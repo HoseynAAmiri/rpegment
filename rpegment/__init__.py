@@ -6,7 +6,7 @@ from .logging_utils import configure_logging
 from .pipeline import SegmentationResult, analyze_mask, load_image, segment_image
 from .src.components.image import save_image
 
-_FALLBACK_VERSION = "1.1.0"
+_FALLBACK_VERSION = "1.2.0"
 
 try:
     __version__ = metadata.version("rpegment")
