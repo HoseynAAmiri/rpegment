@@ -1,9 +1,14 @@
 import argparse
+import logging
 
 from dash import Dash
 from dash_bootstrap_components.themes import BOOTSTRAP
 
-from .src.components.layout import create_layout
+from .logging_utils import configure_logging, get_logger
+from .src.components import image
+from .src.components.layout import create_layout, default_data_dir
+
+logger = get_logger("app")
 
 
 def create_app(data_dir: str | None = None) -> Dash:
@@ -18,7 +23,21 @@ def run(
     port: int = 8050,
     host: str = "127.0.0.1",
     data_dir: str | None = None,
+    verbose: bool = False,
 ) -> None:
+    configure_logging(
+        level=logging.DEBUG if verbose else logging.INFO,
+        include_cellpose=verbose,
+    )
+    resolved_dir = default_data_dir(data_dir)
+    device_type, _ = image.resolve_device("auto")
+    logger.info(
+        "Starting RPEgment web app on http://%s:%d (data_dir=%s, device=%s)",
+        host,
+        port,
+        resolved_dir,
+        device_type,
+    )
     app = create_app(data_dir=data_dir)
     app.run(debug=debug, port=port, host=host)
 
@@ -33,5 +52,17 @@ def main() -> None:
         default=None,
         help="Initial dataset directory for the header file selector.",
     )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable verbose debug logging in the terminal.",
+    )
     args = parser.parse_args()
-    run(debug=args.debug, port=args.port, host=args.host, data_dir=args.data_dir)
+    run(
+        debug=args.debug,
+        port=args.port,
+        host=args.host,
+        data_dir=args.data_dir,
+        verbose=args.verbose,
+    )

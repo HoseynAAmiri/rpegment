@@ -1,4 +1,5 @@
 import hashlib
+import time
 
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
@@ -7,7 +8,10 @@ import numpy as np
 import pandas as pd
 
 from ...cell import Cell
+from ...logging_utils import format_duration, get_logger
 from . import ids, image
+
+logger = get_logger("ui.analysis")
 
 METRIC_LABELS: dict[str, str] = {
     "Label": "Cell Label (ID)",
@@ -289,6 +293,7 @@ def render(app: Dash) -> html.Div:
                 "Clear",
             )
 
+        t0 = time.perf_counter()
         analysis = image.analyze_segmentation_cached(backup)
         cells = image.filter_border_cells(analysis, pixel)
         metric_label = METRIC_LABELS.get(metric, metric)
@@ -367,6 +372,13 @@ def render(app: Dash) -> html.Div:
             stats_btn_label = f"Stats · {len(active_cells)} / {len(cells)} ▾"
             clear_style = {"display": "inline-flex"}
             clear_label = f"Clear ({len(active_cells)})"
+            logger.debug(
+                "Updated filtered analysis view (metric=%s, active=%d/%d) in %s",
+                metric,
+                len(active_cells),
+                len(cells),
+                format_duration(time.perf_counter() - t0),
+            )
             return (
                 heatmap_fig,
                 hist_fig,
@@ -399,6 +411,12 @@ def render(app: Dash) -> html.Div:
         )
         stats_cards = _build_stats_cards(len(analysis.cells), len(cells), all_values)
         stats_btn_label = f"Stats · {len(cells)} cells ▾"
+        logger.debug(
+            "Updated analysis view (metric=%s, cells=%d) in %s",
+            metric,
+            len(cells),
+            format_duration(time.perf_counter() - t0),
+        )
         return (
             heatmap_fig,
             hist_fig,
@@ -438,6 +456,12 @@ def render(app: Dash) -> html.Div:
             filename = "rpegment.csv"
 
         df = pd.DataFrame([cell.__dict__ for cell in cells])
+        logger.info(
+            "Downloading morphology CSV %s (%d cells, filtered=%s)",
+            filename,
+            len(cells),
+            bool(selected_labels),
+        )
         return dcc.send_data_frame(df.to_csv, filename, index=False)
 
     metric_options = [

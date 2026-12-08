@@ -269,9 +269,14 @@ def test_bidirectional_selection_helpers_and_plots():
         uirevision="rev1",
     )
     assert len(hm_fig.layout.images) == 1
-    assert len(hm_fig.data) == 2  # heatmap + centroid scatter (no ring trace)
-    assert hm_fig.data[0].hoverinfo == "none"
-    assert hm_fig.data[1].hoverinfo == "none"
+    assert len(hm_fig.data) == 3  # PNG image + colorbar scatter + centroid scatter
+    assert hm_fig.data[0].type == "image"
+    assert hm_fig.data[0].source.startswith("data:image/png;base64,")
+    assert all(tr.hoverinfo == "none" for tr in hm_fig.data)
+    cb_marker = hm_fig.data[1].marker
+    assert cb_marker.cmin == 100.0
+    assert cb_marker.cmax == 300.0
+    assert cb_marker.colorbar.title.text == "Area (px²)"
     assert hm_fig.layout.dragmode == "select"
     assert hm_fig.layout.clickmode == "event"
     assert hm_fig.layout.hoverdistance == 1
@@ -397,3 +402,341 @@ def test_cellpose_and_scientific_stack_imports():
     assert cv2.__version__
     assert hasattr(feret, "all")
     assert pandas.__version__
+
+
+def test_logging_configuration_is_idempotent():
+    import io
+    import logging
+    from rpegment.logging_utils import configure_logging, format_duration, get_logger
+
+    logger1 = configure_logging(level=logging.INFO, include_cellpose=False)
+    logger2 = configure_logging(level=logging.DEBUG, include_cellpose=False)
+    assert logger1 is logger2
+    assert len(logger2.handlers) == 1
+    assert logger2.propagate is False
+    assert logger2.level == logging.DEBUG
+
+    cp_logger = logging.getLogger("cellpose")
+    assert len(cp_logger.handlers) == 1
+    assert cp_logger.level == logging.INFO  # enabled when DEBUG is active
+    assert cp_logger.propagate is False
+
+    configure_logging(level=logging.INFO, include_cellpose=False)
+    assert cp_logger.level == logging.WARNING
+
+    buf = io.StringIO()
+    mem_handler = logging.StreamHandler(buf)
+    logger2.addHandler(mem_handler)
+    try:
+        sub = get_logger("rpegment.test_sub")
+        assert sub.name == "rpegment.test_sub"
+        sub.info("hello-log")
+        assert "hello-log" in buf.getvalue()
+    finally:
+        logger2.removeHandler(mem_handler)
+
+    assert format_duration(0.042) == "42 ms"
+    assert format_duration(1.234) == "1.23 s"
+
+
+def test_resolve_device_and_cpu_model_defaults(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    if hasattr(torch.backends, "mps"):
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+
+    assert image.resolve_device("auto") == ("cpu", False)
+    assert image.resolve_device("cpu") == ("cpu", False)
+    assert image.resolve_device("cuda") == ("cpu", False)
+    assert image.resolve_device("mps") == ("cpu", False)
+
+    if hasattr(torch.backends, "mps"):
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+        assert image.resolve_device("auto") == ("mps", True)
+        assert image.resolve_device("mps") == ("mps", True)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert image.resolve_device("auto") == ("cuda", True)
+    assert image.resolve_device("cuda") == ("cuda", True)
+
+    init_calls = []
+    eval_calls = []
+
+    class FakeCellposeModel:
+        def __init__(self, gpu=False, use_bfloat16=True, device=None):
+            init_calls.append({"gpu": gpu, "use_bfloat16": use_bfloat16, "device": str(device)})
+
+        def eval(self, img, diameter=None, batch_size=8):
+            eval_calls.append({"diameter": diameter, "batch_size": batch_size})
+            mask = np.zeros(img.shape[:2], dtype=np.int32)
+            mask[4:16, 4:16] = 1
+            return mask, None, None
+
+    monkeypatch.delattr(image.models, "Cellpose", raising=False)
+    monkeypatch.setattr(image.models, "CellposeModel", FakeCellposeModel)
+    monkeypatch.setattr(image, "_MODEL_CACHE", {})
+
+    sample_rgb = np.zeros((24, 24, 3), dtype=np.uint8)
+    image.segment_masks(sample_rgb, device="cpu")
+    image.segment_masks(sample_rgb, device="cuda")
+
+    assert init_calls[0] == {"gpu": False, "use_bfloat16": False, "device": "cpu"}
+    assert init_calls[1] == {"gpu": True, "use_bfloat16": True, "device": "cuda"}
+    assert eval_calls[0]["batch_size"] == 1
+    assert eval_calls[1]["batch_size"] == 8
+
+
+def test_segment_masks_and_analyze_from_labels(tmp_path, monkeypatch):
+    import tifffile
+    import rpegment
+
+    # Build a synthetic label mask with label IDs > 255 to verify 16-bit lossless persistence
+    mask = np.zeros((60, 60), dtype=np.int32)
+    mask[5:25, 5:25] = 300
+    mask[5:25, 27:47] = 301
+    mask[0:10, 50:60] = 302  # touches border
+
+    class FakeModel:
+        def eval(self, img, diameter=None, batch_size=1):
+            return mask, None, None
+
+    monkeypatch.delattr(image.models, "Cellpose", raising=False)
+    monkeypatch.setattr(image, "_get_cellpose_model", lambda *_a, **_k: FakeModel())
+
+    rgb = np.zeros((60, 60, 3), dtype=np.uint8)
+    rgb[:, :, 1] = 150
+
+    labels, skeleton = image.segment_masks(rgb, device="cpu")
+    assert labels.dtype == np.int32
+    assert skeleton.dtype == np.uint8
+    assert np.array_equal(labels, mask)
+    assert np.any(skeleton > 0)
+
+    labels_path = tmp_path / "sample_labels.tif"
+    rpegment.save_image(labels_path, labels)
+    reloaded = tifffile.imread(str(labels_path))
+    assert reloaded.dtype == np.uint16
+    assert np.array_equal(reloaded, mask)
+
+    df_from_file = rpegment.analyze_mask(labels_path, border=1, min_size=10)
+    assert sorted(df_from_file["Label"].tolist()) == [300, 301]
+    assert df_from_file.loc[df_from_file["Label"] == 300, "Area"].iloc[0] == 400.0
+
+
+def test_public_python_api(tmp_path, monkeypatch):
+    import rpegment
+
+    mask = np.zeros((32, 32), dtype=np.int32)
+    mask[4:28, 4:28] = 1
+
+    class FakeModel:
+        def eval(self, img, diameter=None, batch_size=1):
+            return mask, None, None
+
+    monkeypatch.delattr(image.models, "Cellpose", raising=False)
+    monkeypatch.setattr(image, "_get_cellpose_model", lambda *_a, **_k: FakeModel())
+
+    raw = rpegment.load_image(DATA_DIR / "3.TIF")
+    assert raw.ndim == 3 and raw.dtype == np.uint8
+
+    small = raw[:32, :32].copy()
+    result = rpegment.segment_image(small, channel="green", device="cpu")
+    assert isinstance(result, rpegment.SegmentationResult)
+    assert result.overlap().shape == small.shape
+
+    df_labels = result.analyze(border=1, use_labels=True)
+    assert df_labels["Label"].tolist() == [1]
+
+    skel_path = tmp_path / "out_segment.png"
+    rpegment.save_image(skel_path, result.skeleton)
+    assert skel_path.is_file()
+    df_skel = rpegment.analyze_mask(skel_path, border=1)
+    assert len(df_skel) >= 1
+
+
+def test_cli_commands(tmp_path, monkeypatch):
+    import shutil
+    import pandas as pd
+    import tifffile
+    from typer.testing import CliRunner
+    import rpegment
+    from rpegment.cli import cli
+
+    runner = CliRunner()
+
+    res_ver = runner.invoke(cli, ["--version"])
+    assert res_ver.exit_code == 0
+    assert rpegment.__version__ in res_ver.output
+
+    res_info = runner.invoke(cli, ["info"])
+    assert res_info.exit_code == 0
+    assert "PyTorch" in res_info.output
+    assert "Cellpose" in res_info.output
+
+    # CLI analyze on single sample mask and directory
+    analyze_dir = tmp_path / "masks"
+    analyze_dir.mkdir()
+    shutil.copy(DATA_DIR / "3_segment.TIF", analyze_dir / "3_segment.TIF")
+    shutil.copy(DATA_DIR / "1_segment.TIF", analyze_dir / "1_segment.TIF")
+
+    single_csv = tmp_path / "single.csv"
+    res_an_one = runner.invoke(
+        cli, ["analyze", str(analyze_dir / "3_segment.TIF"), "-o", str(single_csv)]
+    )
+    assert res_an_one.exit_code == 0, res_an_one.output
+    assert single_csv.is_file()
+    assert len(pd.read_csv(single_csv)) > 50
+
+    combined_an = tmp_path / "combined_analyze.csv"
+    an_out = tmp_path / "an_out"
+    res_an_dir = runner.invoke(
+        cli,
+        [
+            "analyze",
+            str(analyze_dir),
+            "-o",
+            str(an_out),
+            "--combined-csv",
+            str(combined_an),
+        ],
+    )
+    assert res_an_dir.exit_code == 0, res_an_dir.output
+    assert (an_out / "3_segment_metrics.csv").is_file()
+    assert (an_out / "1_segment_metrics.csv").is_file()
+    df_comb_an = pd.read_csv(combined_an)
+    assert set(df_comb_an["Image"].unique()) == {"1_segment.TIF", "3_segment.TIF"}
+
+    # CLI segment on synthetic directory with mocked Cellpose
+    in_dir = tmp_path / "raw"
+    out_dir = tmp_path / "seg_out"
+    in_dir.mkdir()
+    for name in ("a.tif", "b.tif"):
+        arr = np.full((40, 40, 3), 80, dtype=np.uint8)
+        cv2.imwrite(str(in_dir / name), arr)
+
+    eval_count = 0
+
+    class FakeCLIModel:
+        def eval(self, img, diameter=None, batch_size=1):
+            nonlocal eval_count
+            eval_count += 1
+            mask = np.zeros(img.shape[:2], dtype=np.int32)
+            mask[4:18, 4:18] = 300
+            mask[4:18, 20:36] = 301
+            return mask, None, None
+
+    monkeypatch.delattr(image.models, "Cellpose", raising=False)
+    monkeypatch.setattr(image, "_get_cellpose_model", lambda *_a, **_k: FakeCLIModel())
+
+    combined_seg = out_dir / "all_metrics.csv"
+    res_seg = runner.invoke(
+        cli,
+        [
+            "segment",
+            str(in_dir),
+            "-o",
+            str(out_dir),
+            "--skeleton",
+            "--labels",
+            "--overlap",
+            "--csv",
+            "--combined-csv",
+            str(combined_seg),
+            "--device",
+            "cpu",
+        ],
+    )
+    assert res_seg.exit_code == 0, res_seg.output
+    assert eval_count == 2
+    assert (out_dir / "a_segment.png").is_file()
+    assert (out_dir / "a_labels.tif").is_file()
+    assert (out_dir / "a_overlap.png").is_file()
+    assert (out_dir / "a_metrics.csv").is_file()
+    assert combined_seg.is_file()
+
+    labels_tif = tifffile.imread(str(out_dir / "a_labels.tif"))
+    assert labels_tif.dtype == np.uint16
+    assert set(np.unique(labels_tif).tolist()) == {0, 300, 301}
+
+    df_comb_seg = pd.read_csv(combined_seg)
+    assert set(df_comb_seg["Image"].unique()) == {"a.tif", "b.tif"}
+    assert len(df_comb_seg) == 4
+
+    # Default --no-overwrite should skip already existing per-image outputs
+    res_skip = runner.invoke(
+        cli,
+        [
+            "segment",
+            str(in_dir),
+            "-o",
+            str(out_dir),
+            "--skeleton",
+            "--labels",
+            "--overlap",
+            "--csv",
+        ],
+    )
+    assert res_skip.exit_code == 0, res_skip.output
+    assert eval_count == 2
+
+    # --overwrite should re-run segmentation
+    res_over = runner.invoke(
+        cli,
+        [
+            "segment",
+            str(in_dir),
+            "-o",
+            str(out_dir),
+            "--skeleton",
+            "--overwrite",
+        ],
+    )
+    assert res_over.exit_code == 0, res_over.output
+    assert eval_count == 4
+
+
+def test_plot_heatmap_full_resolution_png_and_compact_json():
+    from typer.testing import CliRunner
+    from rpegment.cli import cli
+
+    seg_path = DATA_DIR / "2_segment.TIF"
+    uri, width, height = image.load_file_as_data_uri(seg_path)
+    assert (width, height) == (1067, 429)
+
+    analysis = image.analyze_segmentation_cached(uri)
+    kept = image.filter_border_cells(analysis, 1)
+    hm_arr = image.get_image_by("Area", analysis.labels, kept)
+    fig = image.plot_heatmap(
+        hm_arr,
+        colorscale="Turbo",
+        metric_label="Area (px²)",
+        cells=kept,
+        active_cells=kept,
+        metric_name="Area",
+        label_map_uri=image.build_label_map_uri(analysis.labels, kept),
+    )
+
+    # Full-resolution RGBA PNG preserved without downsampling
+    raw_png = image._decode(fig.data[0].source)
+    decoded_rgba = cv2.imdecode(
+        np.frombuffer(raw_png, dtype=np.uint8), cv2.IMREAD_UNCHANGED
+    )
+    assert decoded_rgba.shape == (height, width, 4)
+
+    # Flip back to image-row coordinates to verify alpha matches valid vs NaN pixels
+    rgba_top_down = np.flipud(decoded_rgba)
+    nan_mask = np.isnan(hm_arr)
+    assert np.all(rgba_top_down[nan_mask, 3] == 0)
+    assert np.all(rgba_top_down[~nan_mask, 3] == 255)
+
+    # Compact serialized figure JSON (was ~5 MB as float64 Heatmap)
+    fig_json = fig.to_json()
+    assert len(fig_json) < 600_000
+
+    # CLI --help includes Examples sections
+    runner = CliRunner()
+    for args in (["--help"], ["segment", "--help"], ["analyze", "--help"], ["app", "--help"]):
+        res = runner.invoke(cli, args)
+        assert res.exit_code == 0
+        assert "Examples:" in res.output

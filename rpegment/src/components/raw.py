@@ -1,7 +1,12 @@
+import time
+
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
 
+from ...logging_utils import format_duration, get_logger
 from . import ids, image
+
+logger = get_logger("ui.raw")
 
 CHANNEL_OPTIONS = [
     {"label": "Auto", "value": "auto"},
@@ -20,7 +25,14 @@ CHANNEL_OPTIONS = [
 
 def render(app: Dash) -> html.Section:
     @app.callback(
-        Output(ids.STORE_RAW, "data", allow_duplicate=True),
+        [
+            Output(ids.STORE_RAW, "data", allow_duplicate=True),
+            Output(ids.BACKUP_SEGMENT, "data", allow_duplicate=True),
+            Output(ids.STORE_UNDO, "data", allow_duplicate=True),
+            Output(ids.UPLOAD_RAW, "contents"),
+            Output(ids.UPLOAD_RAW_DROP, "contents"),
+            Output(ids.UPLOAD_RAW_OVERLAY, "contents"),
+        ],
         [
             Input(ids.UPLOAD_RAW, "contents"),
             Input(ids.UPLOAD_RAW_DROP, "contents"),
@@ -54,14 +66,23 @@ def render(app: Dash) -> html.Section:
         if contents is None:
             raise PreventUpdate
 
+        t0 = time.perf_counter()
         rgb = image.decode(contents, filename=filename)
         height, width = rgb.shape[:2]
-        return {
+        raw_store = {
             "uri": image.encode(rgb),
             "width": width,
             "height": height,
             "name": filename or "uploaded",
         }
+        logger.info(
+            "Uploaded raw image %s (%dx%d) in %s",
+            raw_store["name"],
+            width,
+            height,
+            format_duration(time.perf_counter() - t0),
+        )
+        return raw_store, None, [], None, None, None
 
     @app.callback(
         [
@@ -115,6 +136,16 @@ def render(app: Dash) -> html.Section:
     ):
         if not raw_store:
             raise PreventUpdate
+        t0 = time.perf_counter()
+        name = raw_store.get("name", "image")
+        logger.info(
+            "Segment button clicked for %s (%sx%s, channel=%s, diameter=%s)",
+            name,
+            raw_store.get("width", "?"),
+            raw_store.get("height", "?"),
+            channel or "auto",
+            diameter if diameter else "auto",
+        )
         raw_rgb = image.decode(raw_store["uri"])
         segment_rgb = image.segment(
             raw_rgb,
@@ -122,7 +153,13 @@ def render(app: Dash) -> html.Section:
             channel=channel or "auto",
             custom_hex=custom_hex,
         )
-        return image.encode(segment_rgb), [], no_update
+        encoded = image.encode(segment_rgb)
+        logger.info(
+            "Segmentation request completed for %s in %s",
+            name,
+            format_duration(time.perf_counter() - t0),
+        )
+        return encoded, [], no_update
 
     return html.Section(
         className="panel-card",

@@ -1,8 +1,13 @@
+import time
+
 from dash import Dash, Input, Output, State, ctx, dcc, html
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
+from ...logging_utils import format_duration, get_logger
 from . import ids, image
+
+logger = get_logger("ui.segment")
 
 
 def render(app: Dash) -> html.Section:
@@ -10,6 +15,9 @@ def render(app: Dash) -> html.Section:
         [
             Output(ids.BACKUP_SEGMENT, "data", allow_duplicate=True),
             Output(ids.STORE_UNDO, "data", allow_duplicate=True),
+            Output(ids.UPLOAD_SEGMENT, "contents"),
+            Output(ids.UPLOAD_SEGMENT_DROP, "contents"),
+            Output(ids.UPLOAD_SEGMENT_OVERLAY, "contents"),
         ],
         [
             Input(ids.UPLOAD_SEGMENT, "contents"),
@@ -44,8 +52,18 @@ def render(app: Dash) -> html.Section:
         if contents is None:
             raise PreventUpdate
 
+        t0 = time.perf_counter()
         segment_rgb = image.decode(contents, filename=filename)
-        return image.encode(segment_rgb), []
+        height, width = segment_rgb.shape[:2]
+        encoded = image.encode(segment_rgb)
+        logger.info(
+            "Uploaded segmentation mask %s (%dx%d) in %s",
+            filename or "uploaded",
+            width,
+            height,
+            format_duration(time.perf_counter() - t0),
+        )
+        return encoded, [], None, None, None
 
     @app.callback(
         [
@@ -121,6 +139,7 @@ def render(app: Dash) -> html.Section:
         if not paths:
             raise PreventUpdate
 
+        t0 = time.perf_counter()
         segment_rgb = image.decode(backup)
         for path in paths:
             segment_rgb = image.modify_segmentation(segment_rgb, path)
@@ -128,6 +147,11 @@ def render(app: Dash) -> html.Section:
         new_backup = image.encode(segment_rgb)
         history = list(undo_stack or [])
         history.append(backup)
+        logger.info(
+            "Applied %d drawn shape(s) to mask in %s",
+            len(paths),
+            format_duration(time.perf_counter() - t0),
+        )
         return new_backup, history[-20:], None
 
     @app.callback(
@@ -144,6 +168,7 @@ def render(app: Dash) -> html.Section:
             raise PreventUpdate
         history = list(undo_stack)
         previous = history.pop()
+        logger.info("Reverted mask edit (%d undo step(s) remaining)", len(history))
         return previous, history
 
     @app.callback(
@@ -163,6 +188,7 @@ def render(app: Dash) -> html.Section:
         if not backup:
             raise PreventUpdate
         image_bytes = image._decode(backup)
+        logger.info("Downloading segmentation mask PNG (%.1f KB)", len(image_bytes) / 1024.0)
         return dcc.send_bytes(
             lambda buf: buf.write(image_bytes),
             filename="rpegment_segment.png",

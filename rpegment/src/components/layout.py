@@ -1,10 +1,14 @@
 from pathlib import Path
+import time
 
 from dash import ALL, Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
+from ...logging_utils import format_duration, get_logger
 from . import analysis, control, ids, image, raw, segment
+
+logger = get_logger("ui.layout")
 
 SUPPORTED_IMAGE_EXTS = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".czi"}
 MASK_EXTS = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
@@ -229,11 +233,13 @@ def create_layout(
 
         resolved = folder.resolve()
         folder_label = resolved.name or str(resolved)
+        entries = list_dataset_entries(resolved)
+        logger.info("Selected dataset folder %s (%d image(s))", resolved, len(entries))
         return (
             str(resolved),
             f"Folder: {folder_label}",
             str(resolved),
-            list_dataset_entries(resolved),
+            entries,
             None,
         )
 
@@ -256,6 +262,7 @@ def create_layout(
         if not raw_path.is_file():
             raise PreventUpdate
 
+        t0 = time.perf_counter()
         raw_uri, width, height = image.load_file_as_data_uri(raw_path)
         raw_store = {
             "uri": raw_uri,
@@ -266,6 +273,14 @@ def create_layout(
 
         seg_path = find_matching_segment(data_dir, raw_path.name)
         seg_uri = image.load_file_as_data_uri(seg_path)[0] if seg_path else None
+        logger.info(
+            "Loaded sample %s (%dx%d, mask=%s) in %s",
+            raw_path.name,
+            width,
+            height,
+            seg_path.name if seg_path else "none",
+            format_duration(time.perf_counter() - t0),
+        )
         return raw_store, seg_uri, []
 
     @app.callback(

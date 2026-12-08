@@ -2,9 +2,14 @@ import base64
 from collections import OrderedDict
 from dataclasses import dataclass
 import functools
+import gc
 import hashlib
+import inspect
 import io
+import math
 from pathlib import Path
+import threading
+import time
 import warnings
 
 import cv2
@@ -12,23 +17,33 @@ import czifile
 import feret
 import numpy as np
 import numpy.typing as npt
+import plotly.colors as plotly_colors
 import plotly.graph_objects as go
+import tifffile
 import torch
 from cellpose import models
 from dash import dcc
 from skimage import measure, morphology, segmentation as sk_segmentation
 
 from ...cell import Cell
+from ...logging_utils import format_duration, get_logger
 
 warnings.simplefilter("ignore", category=FutureWarning)
 
-_ANALYSIS_CACHE_MAX = 8
+logger = get_logger("image")
+
+_ANALYSIS_CACHE_MAX = 3
 _ANALYSIS_CACHE: OrderedDict[str, "SegmentationAnalysis"] = OrderedDict()
+_ANALYSIS_CACHE_LOCK = threading.Lock()
+_ANALYSIS_INFLIGHT: dict[str, threading.Event] = {}
+_MODEL_LOCK = threading.Lock()
+_SEGMENT_LOCK = threading.Lock()
+_MODEL_CACHE: dict[tuple[str, str], object] = {}
 
 
 @dataclass
 class SegmentationAnalysis:
-    labels: npt.NDArray[np.int_]
+    labels: npt.NDArray[np.int32]
     cells: list[Cell]
     border_dists: list[int]
     height: int
@@ -199,6 +214,61 @@ def build_label_map_uri(
     return encode(rgb)
 
 
+@functools.lru_cache(maxsize=16)
+def _colorscale_lut(colorscale: str) -> npt.NDArray[np.uint8]:
+    sample_points = np.linspace(0.0, 1.0, 256).tolist()
+    try:
+        colors = plotly_colors.sample_colorscale(
+            colorscale, sample_points, colortype="tuple"
+        )
+    except Exception:
+        colors = plotly_colors.sample_colorscale(
+            "Turbo", sample_points, colortype="tuple"
+        )
+    rgb = np.clip(np.rint(np.asarray(colors, dtype=np.float64) * 255.0), 0, 255)
+    return rgb.astype(np.uint8)
+
+
+def encode_rgba(image_rgba: npt.NDArray[np.uint8]) -> str:
+    bgra = cv2.cvtColor(image_rgba, cv2.COLOR_RGBA2BGRA)
+    ok, buffer = cv2.imencode(".png", bgra)
+    if not ok:
+        raise ValueError("Failed to encode RGBA image as PNG.")
+    encoded_image = base64.b64encode(buffer.tobytes()).decode("ascii")
+    return f"data:image/png;base64,{encoded_image}"
+
+
+def build_heatmap_uri(
+    image_array: npt.NDArray[np.float64],
+    colorscale: str = "Turbo",
+    zmin: float | None = None,
+    zmax: float | None = None,
+) -> tuple[str, float, float]:
+    height, width = image_array.shape
+    valid = np.isfinite(image_array)
+
+    if zmin is not None and zmax is not None and np.isfinite(zmin) and np.isfinite(zmax):
+        vmin, vmax = float(zmin), float(zmax)
+    elif np.any(valid):
+        valid_vals = image_array[valid]
+        vmin, vmax = float(np.min(valid_vals)), float(np.max(valid_vals))
+    else:
+        vmin, vmax = 0.0, 1.0
+
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    if np.any(valid):
+        if vmax > vmin:
+            norm = np.clip((image_array[valid] - vmin) / (vmax - vmin), 0.0, 1.0)
+        else:
+            norm = np.full(int(np.count_nonzero(valid)), 0.5, dtype=np.float64)
+        idx = np.rint(norm * 255.0).astype(np.int32)
+        rgba[valid, :3] = _colorscale_lut(colorscale)[idx]
+        rgba[valid, 3] = 255
+
+    # Flip vertically so row 0 sits at y=0 and row height-1 sits at y=height-1.
+    return encode_rgba(np.flipud(rgba)), vmin, vmax
+
+
 def plot_heatmap(
     image_array: npt.NDArray[np.float64],
     colorscale: str = "Turbo",
@@ -213,22 +283,48 @@ def plot_heatmap(
     uirevision: str | None = None,
 ) -> go.Figure:
     height, width = image_array.shape
-    heatmap_kwargs: dict = dict(
-        z=np.flipud(image_array),
+    heatmap_uri, cmin, cmax = build_heatmap_uri(
+        image_array,
         colorscale=colorscale,
-        showscale=True,
-        colorbar=dict(
-            title=dict(text=metric_label, side="right"),
-            thickness=14,
-            len=0.9,
-        ),
-        hoverinfo="none",
+        zmin=zmin,
+        zmax=zmax,
     )
-    if zmin is not None and zmax is not None and np.isfinite(zmin) and np.isfinite(zmax):
-        heatmap_kwargs["zmin"] = float(zmin)
-        heatmap_kwargs["zmax"] = float(zmax)
 
-    fig = go.Figure(data=go.Heatmap(**heatmap_kwargs))
+    fig = go.Figure()
+    fig.add_trace(
+        go.Image(
+            source=heatmap_uri,
+            x0=0,
+            y0=0,
+            dx=1,
+            dy=1,
+            colormodel="rgba256",
+            hoverinfo="none",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[None, None],
+            y=[None, None],
+            mode="markers",
+            marker=dict(
+                size=0.1,
+                opacity=0.0,
+                color=[cmin, cmax],
+                colorscale=colorscale,
+                cmin=cmin,
+                cmax=cmax,
+                showscale=True,
+                colorbar=dict(
+                    title=dict(text=metric_label, side="right"),
+                    thickness=14,
+                    len=0.9,
+                ),
+            ),
+            hoverinfo="none",
+            showlegend=False,
+        )
+    )
 
     if silhouette_uri:
         fig.add_layout_image(
@@ -579,16 +675,86 @@ def extract_signal_channel(
     return np.clip(np.rint(signal), 0, 255).astype(np.uint8)
 
 
-@functools.lru_cache(maxsize=2)
-def _get_cellpose_model(model_type: str = "cyto3"):
-    use_gpu = False
+def resolve_device(device: str = "auto") -> tuple[str, bool]:
+    """Resolve compute device (``auto``, ``cpu``, ``cuda``, or ``mps``) to ``(device_type, use_gpu)``."""
+    dev = (device or "auto").strip().lower()
+    if dev not in {"auto", "cpu", "cuda", "mps"}:
+        raise ValueError(
+            f"Unsupported device {device!r}. Choose from 'auto', 'cpu', 'cuda', or 'mps'."
+        )
+
     try:
-        use_gpu = bool(torch.cuda.is_available())
+        has_cuda = bool(torch.cuda.is_available())
     except Exception:
-        use_gpu = False
-    if hasattr(models, "Cellpose"):
-        return models.Cellpose(gpu=use_gpu, model_type=model_type)
-    return models.CellposeModel(gpu=use_gpu)
+        has_cuda = False
+
+    try:
+        mps_backend = getattr(torch.backends, "mps", None)
+        has_mps = bool(mps_backend is not None and mps_backend.is_available())
+    except Exception:
+        has_mps = False
+
+    if dev == "auto":
+        if has_cuda:
+            return "cuda", True
+        if has_mps:
+            return "mps", True
+        return "cpu", False
+
+    if dev == "cuda":
+        if has_cuda:
+            return "cuda", True
+        logger.warning("CUDA requested but not available; falling back to CPU.")
+        return "cpu", False
+
+    if dev == "mps":
+        if has_mps:
+            return "mps", True
+        logger.warning("MPS requested but not available; falling back to CPU.")
+        return "cpu", False
+
+    return "cpu", False
+
+
+def _get_cellpose_model(model_type: str = "cyto3", device: str = "auto"):
+    device_type, use_gpu = resolve_device(device)
+    cache_key = (model_type, device_type)
+    with _MODEL_LOCK:
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        t0 = time.perf_counter()
+        is_v3 = hasattr(models, "Cellpose")
+        use_bfloat16 = device_type == "cuda"
+        dtype_label = "bfloat16" if use_bfloat16 else "float32"
+        logger.info(
+            "Loading Cellpose model (type=%s, device=%s, dtype=%s); first run may download weights...",
+            model_type,
+            device_type,
+            dtype_label,
+        )
+
+        if is_v3:
+            model = models.Cellpose(gpu=use_gpu, model_type=model_type)
+        else:
+            sig_params = inspect.signature(models.CellposeModel.__init__).parameters
+            kwargs: dict[str, object] = {"gpu": use_gpu}
+            if "use_bfloat16" in sig_params:
+                # Software-emulated bfloat16 on CPU causes severe slowdowns; keep float32 on CPU/MPS.
+                kwargs["use_bfloat16"] = use_bfloat16
+            if "device" in sig_params:
+                kwargs["device"] = torch.device(device_type)
+            model = models.CellposeModel(**kwargs)
+
+        _MODEL_CACHE[cache_key] = model
+        logger.info(
+            "Cellpose model ready on %s (%s) in %s",
+            device_type,
+            dtype_label,
+            format_duration(time.perf_counter() - t0),
+        )
+        return model
 
 
 def _extract_boundaries_from_masks(mask_labels: np.ndarray) -> npt.NDArray[np.uint8]:
@@ -603,29 +769,140 @@ def _extract_boundaries_from_masks(mask_labels: np.ndarray) -> npt.NDArray[np.ui
     return cv2.cvtColor(res, cv2.COLOR_GRAY2RGB)
 
 
+def segment_masks(
+    image: npt.NDArray[np.uint8],
+    diameter: float | None = None,
+    channel: str = "auto",
+    custom_hex: str | None = None,
+    device: str = "auto",
+    batch_size: int | None = None,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.uint8]]:
+    """Run Cellpose segmentation and return ``(label_mask_2d, skeleton_boundaries_rgb)``."""
+    device_type, _ = resolve_device(device)
+    eval_batch_size = (
+        int(batch_size)
+        if (batch_size is not None and batch_size > 0)
+        else (1 if device_type == "cpu" else 8)
+    )
+    eval_diameter = float(diameter) if diameter and diameter > 0 else None
+
+    height, width = image.shape[:2]
+    rescale = (30.0 / eval_diameter) if eval_diameter is not None else 1.0
+    ly = max(1, int(height * rescale))
+    lx = max(1, int(width * rescale))
+    bsize = 256
+    ny = 1 if ly <= bsize else int(math.ceil(1.2 * ly / bsize))
+    nx = 1 if lx <= bsize else int(math.ceil(1.2 * lx / bsize))
+    est_tiles = ny * nx
+
+    diam_str = f"{eval_diameter:.1f} px" if eval_diameter is not None else "auto"
+    if device_type == "cpu":
+        logger.info(
+            "Starting segmentation (%dx%d, channel=%s, diameter=%s, device=cpu, batch_size=%d, ~%d tiles) — running on CPU, this may take a moment on large images",
+            width,
+            height,
+            channel,
+            diam_str,
+            eval_batch_size,
+            est_tiles,
+        )
+    else:
+        logger.info(
+            "Starting segmentation (%dx%d, channel=%s, diameter=%s, device=%s, batch_size=%d, ~%d tiles)",
+            width,
+            height,
+            channel,
+            diam_str,
+            device_type,
+            eval_batch_size,
+            est_tiles,
+        )
+
+    acquired_immediately = _SEGMENT_LOCK.acquire(blocking=False)
+    if not acquired_immediately:
+        logger.info("Waiting for active segmentation job to finish...")
+        _SEGMENT_LOCK.acquire()
+
+    try:
+        t_total = time.perf_counter()
+
+        t_ch = time.perf_counter()
+        signal_2d = extract_signal_channel(image, channel=channel, custom_hex=custom_hex)
+        logger.debug(
+            "Extracted signal channel %r in %s",
+            channel,
+            format_duration(time.perf_counter() - t_ch),
+        )
+
+        if (device or "auto").strip().lower() == "auto":
+            model = _get_cellpose_model("cyto3")
+        else:
+            model = _get_cellpose_model("cyto3", device=device)
+
+        t_eval = time.perf_counter()
+        if hasattr(models, "Cellpose"):
+            result = model.eval(
+                [signal_2d],
+                diameter=eval_diameter,
+                channels=[[0, 0]],
+            )  # type: ignore
+        else:
+            eval_sig = inspect.signature(model.eval).parameters
+            eval_kwargs: dict[str, object] = {"diameter": eval_diameter}
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in eval_sig.values()
+            )
+            if "batch_size" in eval_sig or has_var_kw:
+                eval_kwargs["batch_size"] = eval_batch_size
+            result = model.eval(signal_2d, **eval_kwargs)  # type: ignore
+
+        masks = result[0]
+        mask_2d = np.asarray(
+            masks[0] if isinstance(masks, list) else masks,
+            dtype=np.int32,
+        )
+        n_cells = int(mask_2d.max()) if mask_2d.size > 0 else 0
+        logger.info(
+            "Cellpose inference finished in %s (%d cells detected)",
+            format_duration(time.perf_counter() - t_eval),
+            n_cells,
+        )
+
+        t_skel = time.perf_counter()
+        boundaries_rgb = _extract_boundaries_from_masks(mask_2d)
+        logger.info(
+            "Skeleton boundary extraction finished in %s (total segmentation: %s)",
+            format_duration(time.perf_counter() - t_skel),
+            format_duration(time.perf_counter() - t_total),
+        )
+        return mask_2d, boundaries_rgb
+    finally:
+        _SEGMENT_LOCK.release()
+        gc.collect()
+        if device_type == "cuda":
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+
 def segment(
     image: npt.NDArray[np.uint8],
     diameter: float | None = None,
     channel: str = "auto",
     custom_hex: str | None = None,
+    device: str = "auto",
+    batch_size: int | None = None,
 ) -> npt.NDArray[np.uint8]:
-    model = _get_cellpose_model("cyto3")
-    signal_2d = extract_signal_channel(image, channel=channel, custom_hex=custom_hex)
-    eval_diameter = float(diameter) if diameter and diameter > 0 else None
-    if hasattr(models, "Cellpose"):
-        result = model.eval(
-            [signal_2d],
-            diameter=eval_diameter,
-            channels=[[0, 0]],
-        )  # type: ignore
-    else:
-        result = model.eval(
-            signal_2d,
-            diameter=eval_diameter,
-        )  # type: ignore
-    masks = result[0]
-    mask_2d = masks[0] if isinstance(masks, list) else masks
-    return _extract_boundaries_from_masks(mask_2d)
+    _, boundaries_rgb = segment_masks(
+        image,
+        diameter=diameter,
+        channel=channel,
+        custom_hex=custom_hex,
+        device=device,
+        batch_size=batch_size,
+    )
+    return boundaries_rgb
 
 
 def overlap(
@@ -683,7 +960,7 @@ def modify_segmentation(
 def label_cells(
     image_array: npt.NDArray[np.uint8],
     min_size: int = 10,
-) -> npt.NDArray[np.int_]:
+) -> npt.NDArray[np.int32]:
     gray = image_array[:, :, 0] if image_array.ndim == 3 else image_array
     foreground = gray < 128
     labeled = measure.label(foreground, background=0, connectivity=1)
@@ -697,7 +974,7 @@ def label_cells(
         small[0] = False
         labeled[small[labeled]] = 0
 
-    return labeled.astype(np.int_)
+    return labeled.astype(np.int32)
 
 
 def get_neighbor_counts(
@@ -764,11 +1041,23 @@ def get_all_cells(labeled_image: npt.NDArray[np.int_]) -> list[Cell]:
     ]
 
 
-def analyze_segmentation(segment_2d: npt.NDArray[np.uint8]) -> SegmentationAnalysis:
-    labels = label_cells(segment_2d)
-    height, width = labels.shape
-    props = measure.regionprops(labels)
-    neighbor_counts = get_neighbor_counts(labels)
+def analyze_segmentation_from_labels(
+    labels: npt.NDArray[np.int_ | np.int32],
+    min_size: int = 10,
+) -> SegmentationAnalysis:
+    t0 = time.perf_counter()
+    lbl = np.asarray(labels, dtype=np.int32)
+    if min_size > 1 and lbl.size > 0 and lbl.max() > 0:
+        counts = np.bincount(lbl.ravel())
+        small = counts < min_size
+        small[0] = False
+        if np.any(small):
+            lbl = lbl.copy()
+            lbl[small[lbl]] = 0
+
+    height, width = lbl.shape
+    props = measure.regionprops(lbl)
+    neighbor_counts = get_neighbor_counts(lbl)
 
     cells: list[Cell] = []
     border_dists: list[int] = []
@@ -780,8 +1069,15 @@ def analyze_segmentation(segment_2d: npt.NDArray[np.uint8]) -> SegmentationAnaly
         cells.append(prop2cell(prop, int(neighbor_counts[prop.label]), height))
         border_dists.append(border_dist)
 
+    logger.debug(
+        "Analyzed %d cells (%dx%d) in %s",
+        len(cells),
+        width,
+        height,
+        format_duration(time.perf_counter() - t0),
+    )
     return SegmentationAnalysis(
-        labels=labels,
+        labels=lbl,
         cells=cells,
         border_dists=border_dists,
         height=height,
@@ -789,19 +1085,57 @@ def analyze_segmentation(segment_2d: npt.NDArray[np.uint8]) -> SegmentationAnaly
     )
 
 
+def analyze_segmentation(
+    segment_2d: npt.NDArray[np.uint8],
+    min_size: int = 10,
+) -> SegmentationAnalysis:
+    labels = label_cells(segment_2d, min_size=min_size)
+    return analyze_segmentation_from_labels(labels, min_size=1)
+
+
 def analyze_segmentation_cached(backup: str) -> SegmentationAnalysis:
     key = hashlib.blake2b(backup.encode("ascii"), digest_size=16).hexdigest()
-    cached = _ANALYSIS_CACHE.get(key)
-    if cached is not None:
-        _ANALYSIS_CACHE.move_to_end(key)
-        return cached
 
-    segment_array = decode(backup)
-    analysis = analyze_segmentation(segment_array[:, :, 0])
-    _ANALYSIS_CACHE[key] = analysis
-    if len(_ANALYSIS_CACHE) > _ANALYSIS_CACHE_MAX:
-        _ANALYSIS_CACHE.popitem(last=False)
-    return analysis
+    while True:
+        wait_event: threading.Event | None = None
+        is_owner = False
+        with _ANALYSIS_CACHE_LOCK:
+            cached = _ANALYSIS_CACHE.get(key)
+            if cached is not None:
+                _ANALYSIS_CACHE.move_to_end(key)
+                logger.debug("Analysis cache hit (%s, %d cells)", key[:8], len(cached.cells))
+                return cached
+
+            wait_event = _ANALYSIS_INFLIGHT.get(key)
+            if wait_event is None:
+                wait_event = threading.Event()
+                _ANALYSIS_INFLIGHT[key] = wait_event
+                is_owner = True
+
+        if not is_owner:
+            wait_event.wait()
+            continue
+
+        try:
+            t0 = time.perf_counter()
+            segment_array = decode(backup)
+            analysis = analyze_segmentation(segment_array[:, :, 0])
+            with _ANALYSIS_CACHE_LOCK:
+                _ANALYSIS_CACHE[key] = analysis
+                if len(_ANALYSIS_CACHE) > _ANALYSIS_CACHE_MAX:
+                    _ANALYSIS_CACHE.popitem(last=False)
+            logger.info(
+                "Analyzed segmentation (%dx%d, %d cells) in %s",
+                analysis.width,
+                analysis.height,
+                len(analysis.cells),
+                format_duration(time.perf_counter() - t0),
+            )
+            return analysis
+        finally:
+            with _ANALYSIS_CACHE_LOCK:
+                _ANALYSIS_INFLIGHT.pop(key, None)
+            wait_event.set()
 
 
 def filter_border_cells(
@@ -855,3 +1189,32 @@ def remove_border_cells(
         ).tolist()
     )
     return [cell for cell in cells if cell.Label not in border_labels]
+
+
+def save_image(path: str | Path, array: np.ndarray) -> Path:
+    """Save an RGB/grayscale uint8 image or a lossless 2D integer label mask to disk."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    arr = np.asarray(array)
+    if arr.ndim == 2 and arr.dtype in (np.uint16, np.int32, np.uint32, np.int64):
+        min_v = int(arr.min()) if arr.size > 0 else 0
+        max_v = int(arr.max()) if arr.size > 0 else 0
+        if min_v >= 0 and max_v <= 65535:
+            out_arr = arr.astype(np.uint16)
+        elif min_v >= 0:
+            out_arr = arr.astype(np.uint32)
+        else:
+            out_arr = arr.astype(np.int32)
+        tifffile.imwrite(str(out_path), out_arr, compression="zlib")
+        return out_path.resolve()
+
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        to_write = cv2.cvtColor(arr[:, :, :3].astype(np.uint8), cv2.COLOR_RGB2BGR)
+    else:
+        to_write = arr.astype(np.uint8)
+
+    ok = cv2.imwrite(str(out_path), to_write)
+    if not ok:
+        raise ValueError(f"Failed to write image to {out_path}")
+    return out_path.resolve()
